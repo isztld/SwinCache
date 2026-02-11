@@ -1,0 +1,67 @@
+# SwinCache default configuration
+# See CLAUDE.md for explanation of each parameter
+
+model:
+  name: swin_tiny_patch4_window7_224
+  pretrained: true
+  window_size: 7  # M
+
+cache:
+  # Per-stage epsilon thresholds for similarity test
+  # Lower = more conservative (fewer cache hits, higher accuracy)
+  # Higher = more aggressive (more hits, faster, potentially lower accuracy)
+  epsilon:
+    stage_1: 0.01
+    stage_2: 0.008
+    stage_3: 0.005
+    stage_4: null  # null = always recompute (recommended)
+
+  # Which stages to cache (stage 4 should always be false)
+  enabled_stages: [1, 2, 3]
+
+  # Whether to use linear correction on cache hits
+  use_correction: false
+
+  # Maximum number of images to keep in cache (LRU eviction)
+  max_cached_images: 100
+
+  # Data type for cached activations
+  cache_dtype: float32  # float32 or float16
+
+similarity:
+  # Metric for comparing window inputs
+  metric: frobenius  # frobenius | cosine | l1
+
+  # Whether to use perceptual hash for coarse pre-filtering
+  use_phash_prefilter: false
+  phash_size: 8  # bits for perceptual hash
+
+correction:
+  # Path to pretrained correction matrices (null = not available)
+  # Train with: python scripts/train_correction.py --num-samples 5000 --epochs 10
+  checkpoint: checkpoints/correction_bank.pt
+
+  # Training config for distillation
+  distill:
+    num_samples: 10000
+    perturbation_std: 0.02
+    learning_rate: 0.001
+    epochs: 10
+
+benchmark:
+  # ImageNet val directory
+  data_dir: null
+  batch_size: 1  # per-image caching requires batch_size=1 for PoC
+  num_workers: 4
+  num_images: null  # null = all, or set integer for subset
+
+  # Perturbation types for generating image pairs
+  perturbations:
+    - type: gaussian_noise
+      params: {std: [0.01, 0.02, 0.05, 0.1]}
+    - type: crop
+      params: {scale: [0.8, 0.9, 0.95]}
+    - type: jpeg_compression
+      params: {quality: [50, 70, 90]}
+    - type: color_jitter
+      params: {brightness: 0.1, contrast: 0.1, saturation: 0.1}
