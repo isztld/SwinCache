@@ -547,6 +547,8 @@ def main():
     parser.add_argument("--epsilon", type=float, default=0.01, help="Cache threshold")
     parser.add_argument("--num-images", type=int, default=None, help="Limit to first N images")
     parser.add_argument("--device", type=str, default="auto", help="Device (cuda/cpu/auto)")
+    parser.add_argument("--backend", type=str, default="hooks", choices=["hooks", "triton"],
+                        help="Cache backend: 'hooks' (Python monkey-patch) or 'triton' (fused GPU kernels)")
     parser.add_argument("--output", type=str, default="benchmarks/results/benchmark.json")
     args = parser.parse_args()
 
@@ -558,14 +560,18 @@ def main():
     print(f"Using device: {device}")
 
     # Load model
-    print("Loading Swin-T...")
-    model = CachedSwinTransformer.from_pretrained()
+    print(f"Loading Swin-T (backend={args.backend})...")
+    if args.backend == "triton":
+        from swincache.swin_cached_triton import TritonCachedSwinTransformer
+        model = TritonCachedSwinTransformer.from_pretrained()
+    else:
+        model = CachedSwinTransformer.from_pretrained()
     model = model.to(device)
     model.eval()
     model.set_epsilon(args.epsilon)
     print(model)
 
-    all_results = {"config": {"epsilon": args.epsilon, "device": str(device)}}
+    all_results = {"config": {"epsilon": args.epsilon, "device": str(device), "backend": args.backend}}
 
     has_dataset = args.data_dir or args.fake_data or args.cifar10
 

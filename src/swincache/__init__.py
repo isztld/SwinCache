@@ -12,3 +12,10 @@ __all__ = [
     "compute_window_delta",
     "CachedSwinTransformer",
 ]
+
+# Lazy import for Triton backend (requires triton + CUDA)
+def __getattr__(name):
+    if name == "TritonCachedSwinTransformer":
+        from swincache.swin_cached_triton import TritonCachedSwinTransformer
+        return TritonCachedSwinTransformer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
