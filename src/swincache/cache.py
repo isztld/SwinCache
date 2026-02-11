@@ -43,8 +43,38 @@ class CacheEntry:
         return total
 
 
+@dataclass
+class BlockCacheEntry:
+    """All windows for a single (image, stage, block) as pre-stacked GPU tensors.
+
+    This avoids per-window dict lookups and lock acquisitions — one entry
+    replaces nW individual CacheEntry objects for the Triton backend.
+    """
+
+    input_patches: torch.Tensor       # (nW, M*M, C)
+    output_activations: torch.Tensor  # (nW, M*M, C)
+    mlp_output: Optional[torch.Tensor] = None  # (nW, M*M, C)
+    num_windows: int = 0
+    ref_count: int = 1
+
+    @property
+    def device(self) -> torch.device:
+        return self.output_activations.device
+
+    def memory_bytes(self) -> int:
+        total = (
+            self.input_patches.element_size() * self.input_patches.nelement()
+            + self.output_activations.element_size()
+            * self.output_activations.nelement()
+        )
+        if self.mlp_output is not None:
+            total += self.mlp_output.element_size() * self.mlp_output.nelement()
+        return total
+
+
 # Type alias for cache keys
 CacheKey = tuple[str, int, int, int]  # (image_id, stage, block, window_idx)
+BlockCacheKey = tuple[str, int, int]  # (image_id, stage, block)
 
 
 class WindowCache:
@@ -75,8 +105,11 @@ class WindowCache:
         self.max_images = max_images
         self.dtype = dtype
 
-        # Main storage: CacheKey -> CacheEntry
+        # Main storage: CacheKey -> CacheEntry (per-window, used by hooks backend)
         self._entries: dict[CacheKey, CacheEntry] = {}
+
+        # Block-level storage: BlockCacheKey -> BlockCacheEntry (used by Triton backend)
+        self._block_entries: dict[BlockCacheKey, BlockCacheEntry] = {}
 
         # LRU tracking per image
         self._image_order: OrderedDict[str, None] = OrderedDict()
@@ -173,6 +206,83 @@ class WindowCache:
             self._image_order.move_to_end(target_image_id)
             return True
 
+    # ── Block-level bulk API (Triton backend) ─────────────────
+
+    def get_block(
+        self, image_id: str, stage: int, block: int
+    ) -> Optional[BlockCacheEntry]:
+        """
+        Retrieve a block-level cache entry (all windows at once).
+        Single dict lookup + lock acquisition instead of nW individual gets.
+        """
+        key: BlockCacheKey = (image_id, stage, block)
+        with self._lock:
+            self._total_queries += 1
+            entry = self._block_entries.get(key)
+            if entry is not None:
+                self._hits += 1
+                if image_id in self._image_order:
+                    self._image_order.move_to_end(image_id)
+                return entry
+            else:
+                self._misses += 1
+                return None
+
+    def put_block(
+        self,
+        image_id: str,
+        stage: int,
+        block: int,
+        input_patches: torch.Tensor,
+        output_activations: torch.Tensor,
+        mlp_output: Optional[torch.Tensor] = None,
+    ) -> None:
+        """
+        Store all windows for a (image, stage, block) as a single stacked entry.
+        Replaces nW individual put() calls with one dict write.
+        """
+        key: BlockCacheKey = (image_id, stage, block)
+        with self._lock:
+            old_entry = self._block_entries.get(key)
+            if old_entry is not None and old_entry.ref_count > 1:
+                old_entry.ref_count -= 1
+
+            nW = input_patches.shape[0]
+            self._block_entries[key] = BlockCacheEntry(
+                input_patches=input_patches.detach().to(self.dtype),
+                output_activations=output_activations.detach().to(self.dtype),
+                mlp_output=mlp_output.detach().to(self.dtype) if mlp_output is not None else None,
+                num_windows=nW,
+                ref_count=1,
+            )
+
+            self._image_order[image_id] = None
+            self._image_order.move_to_end(image_id)
+            self._evict_if_needed()
+
+    def share_block(
+        self,
+        source_image_id: str,
+        target_image_id: str,
+        stage: int,
+        block: int,
+    ) -> bool:
+        """
+        Make target_image share source_image's block entry (COW).
+        Single operation instead of nW individual share() calls.
+        """
+        source_key: BlockCacheKey = (source_image_id, stage, block)
+        target_key: BlockCacheKey = (target_image_id, stage, block)
+        with self._lock:
+            source_entry = self._block_entries.get(source_key)
+            if source_entry is None:
+                return False
+            self._block_entries[target_key] = source_entry
+            source_entry.ref_count += 1
+            self._image_order[target_image_id] = None
+            self._image_order.move_to_end(target_image_id)
+            return True
+
     def invalidate_image(self, image_id: str) -> int:
         """
         Remove all entries for an image. Decrements ref counts (COW-safe).
@@ -180,15 +290,19 @@ class WindowCache:
         """
         removed = 0
         with self._lock:
+            # Per-window entries
             keys_to_remove = [k for k in self._entries if k[0] == image_id]
             for key in keys_to_remove:
                 entry = self._entries[key]
                 entry.ref_count -= 1
-                if entry.ref_count <= 0:
-                    del self._entries[key]
-                else:
-                    # Other images still reference this block; just remove our pointer
-                    del self._entries[key]
+                del self._entries[key]
+                removed += 1
+            # Block-level entries
+            block_keys = [k for k in self._block_entries if k[0] == image_id]
+            for key in block_keys:
+                entry = self._block_entries[key]
+                entry.ref_count -= 1
+                del self._block_entries[key]
                 removed += 1
             self._image_order.pop(image_id, None)
         return removed
@@ -197,15 +311,18 @@ class WindowCache:
         """Evict oldest images if cache exceeds max_images."""
         while len(self._image_order) > self.max_images:
             oldest_image, _ = self._image_order.popitem(last=False)
-            # Remove all entries for this image
+            # Remove per-window entries
             keys_to_remove = [k for k in self._entries if k[0] == oldest_image]
             for key in keys_to_remove:
                 entry = self._entries[key]
                 entry.ref_count -= 1
-                if entry.ref_count <= 0:
-                    del self._entries[key]
-                else:
-                    del self._entries[key]
+                del self._entries[key]
+            # Remove block-level entries
+            block_keys = [k for k in self._block_entries if k[0] == oldest_image]
+            for key in block_keys:
+                entry = self._block_entries[key]
+                entry.ref_count -= 1
+                del self._block_entries[key]
 
     # ── Stats ──────────────────────────────────────────────────
 
@@ -217,7 +334,7 @@ class WindowCache:
 
     @property
     def num_entries(self) -> int:
-        return len(self._entries)
+        return len(self._entries) + len(self._block_entries)
 
     @property
     def num_images(self) -> int:
@@ -229,6 +346,11 @@ class WindowCache:
         seen_ids: set[int] = set()
         total = 0
         for entry in self._entries.values():
+            eid = id(entry)
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                total += entry.memory_bytes()
+        for entry in self._block_entries.values():
             eid = id(entry)
             if eid not in seen_ids:
                 seen_ids.add(eid)
@@ -247,6 +369,7 @@ class WindowCache:
         """Remove all entries."""
         with self._lock:
             self._entries.clear()
+            self._block_entries.clear()
             self._image_order.clear()
         self.reset_stats()
 

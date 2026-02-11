@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from timm.models.swin_transformer import window_partition, window_reverse
 
-from swincache.cache import WindowCache, CacheEntry
+from swincache.cache import WindowCache, BlockCacheEntry
 from swincache.triton_kernels import (
     window_similarity_kernel,
     gather_miss_windows,
@@ -41,6 +41,8 @@ def _build_reference_tensors(
     """
     Bulk-fetch cached inputs and outputs for all windows from the reference image.
 
+    Uses block-level cache (single dict lookup) instead of per-window lookups.
+
     Returns:
         ref_inputs:       (num_windows, M*M, C) or None if no valid entries
         ref_attn_outputs: (num_windows, M*M, C) or None
@@ -48,34 +50,27 @@ def _build_reference_tensors(
         ref_valid:        bool (num_windows,) — True if cache entry exists for this window
         mlp_valid:        bool (num_windows,) — True if MLP output is cached for this window
     """
-    ref_valid = torch.zeros(num_windows, dtype=torch.bool, device=device)
-    mlp_valid = torch.zeros(num_windows, dtype=torch.bool, device=device)
-    entries: list[CacheEntry | None] = []
+    # Single dict lookup + lock acquisition — replaces nW individual cache.get() calls
+    block_entry = cache.get_block(ref_id, stage_idx, block_idx)
 
-    for w in range(num_windows):
-        entry = cache.get(ref_id, stage_idx, block_idx, w)
-        entries.append(entry)
-        if entry is not None:
-            ref_valid[w] = True
-
-    if not ref_valid.any():
+    if block_entry is None:
+        ref_valid = torch.zeros(num_windows, dtype=torch.bool, device=device)
+        mlp_valid = torch.zeros(num_windows, dtype=torch.bool, device=device)
         return None, None, None, ref_valid, mlp_valid
 
-    # Get shape from first valid entry
-    first_valid = next(e for e in entries if e is not None)
-    seq_len, C = first_valid.input_patches.shape
+    # Block entry stores all windows — all are valid
+    ref_valid = torch.ones(num_windows, dtype=torch.bool, device=device)
 
-    ref_inputs = torch.zeros(num_windows, seq_len, C, device=device, dtype=torch.float32)
-    ref_attn_outputs = torch.zeros(num_windows, seq_len, C, device=device, dtype=torch.float32)
-    ref_mlp_outputs = torch.zeros(num_windows, seq_len, C, device=device, dtype=torch.float32)
+    # Tensors are already stacked on GPU — just ensure correct device
+    ref_inputs = block_entry.input_patches.to(device=device, dtype=torch.float32)
+    ref_attn_outputs = block_entry.output_activations.to(device=device, dtype=torch.float32)
 
-    for w, entry in enumerate(entries):
-        if entry is not None:
-            ref_inputs[w] = entry.input_patches.to(device)
-            ref_attn_outputs[w] = entry.output_activations.to(device)
-            if entry.mlp_output is not None:
-                ref_mlp_outputs[w] = entry.mlp_output.to(device)
-                mlp_valid[w] = True
+    if block_entry.mlp_output is not None:
+        ref_mlp_outputs = block_entry.mlp_output.to(device=device, dtype=torch.float32)
+        mlp_valid = torch.ones(num_windows, dtype=torch.bool, device=device)
+    else:
+        ref_mlp_outputs = torch.zeros_like(ref_inputs)
+        mlp_valid = torch.zeros(num_windows, dtype=torch.bool, device=device)
 
     return ref_inputs, ref_attn_outputs, ref_mlp_outputs, ref_valid, mlp_valid
 
@@ -291,14 +286,15 @@ def triton_cached_block_forward(
     # MLP residual
     x = x + block.drop_path2(mlp_spatial)
 
-    # ── 9. Update cache for miss windows ──
-    for w in range(nW):
-        if full_hit[w]:
-            cache.share(reference_id, image_id, stage_idx, block_idx, w)
-        else:
-            cache.put(
-                image_id, stage_idx, block_idx, w,
-                x_windows[w], attn_windows[w], mlp_windows[w],
-            )
+    # ── 9. Update cache (block-level bulk) ──
+    if num_hit == nW and full_hit.all():
+        # All windows hit with MLP — share the entire block (COW, no copy)
+        cache.share_block(reference_id, image_id, stage_idx, block_idx)
+    else:
+        # Some or all windows missed — store the full merged tensors as one block
+        cache.put_block(
+            image_id, stage_idx, block_idx,
+            x_windows[:nW], attn_windows, mlp_windows,
+        )
 
     return x
